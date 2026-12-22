@@ -1,0 +1,320 @@
+#include <Arduino.h>
+
+// --- Пины по распиновке (TB6600, без акселерометра, управление ENA на D0) ---
+constexpr uint8_t PIN_TB_EN    = D0; // GPIO16 -> ENA- (при 3V3 на ENA+: HIGH = вкл. мотор, LOW = выкл. мотор)
+constexpr uint8_t PIN_LIM_TOP  = D3; // GPIO0  -> концевик верхний NO -> GND (нажат = LOW)
+constexpr uint8_t PIN_TB_STEP  = D5; // GPIO14 -> PUL- (при 3V3 на PUL+ активный импульс = LOW)
+constexpr uint8_t PIN_TB_DIR   = D6; // GPIO12 -> DIR- (при 3V3 на DIR+ уровень инвертирован)
+constexpr uint8_t PIN_LIM_BOT  = D7; // GPIO13 -> концевик нижний NC -> GND (в покое = LOW, нажат = HIGH)
+
+// --- Кинематика (NEMA 17 200 шагов/об, микрошаг 1/16 = 3200 шагов/об, шестерня 40 мм) ---
+constexpr float GEAR_DIAMETER_MM     = 40.0f;
+constexpr float GEAR_CIRCUMFERENCE_MM = 3.14159265f * GEAR_DIAMETER_MM;
+constexpr int   STEPS_PER_REV        = 200 * 16;
+constexpr float MM_PER_STEP          = GEAR_CIRCUMFERENCE_MM / static_cast<float>(STEPS_PER_REV);
+
+// --- Калибровка: 769 шагов = 30.20 мм, центр = 384 шага (15.10 мм) ---
+constexpr long  BOT_BACKOFF_STEPS    = 30L;
+constexpr long  TRAVEL_STEPS         = 769L;
+constexpr float TRAVEL_MM            = TRAVEL_STEPS * MM_PER_STEP;
+constexpr long  CENTER_STEPS         = TRAVEL_STEPS / 2L;
+constexpr long  SAFE_MARGIN_STEPS    = 4L;
+
+// --- Направление, быстрое снятие удержания и плавные тайминги ---
+bool               dirUpIsLow              = true;
+constexpr bool     AUTO_FLIP_DIR           = true;
+constexpr bool     DISABLE_HOLD_WHEN_IDLE  = true; // Снимать ток удержания при остановке
+constexpr unsigned long IDLE_RELEASE_MS    = 120;  // Быстро снимать удержание в паузах для снижения нагрева
+constexpr uint16_t ENA_SETTLE_US         = 200;
+constexpr uint16_t DIR_SETTLE_US         = 50;
+constexpr uint16_t STEP_PULSE_US         = 12;
+constexpr uint16_t HOME_STEP_DELAY_US    = 1500;
+constexpr uint16_t RUN_MIN_DELAY_US      = 480;
+constexpr uint16_t RUN_MAX_DELAY_US      = 1200;
+constexpr uint16_t ACCEL_RAMP_STEP_US    = 12;
+constexpr unsigned long TELEMETRY_TIMEOUT_MS = 1500;
+
+long currentStep         = 0L;
+long targetStep          = CENTER_STEPS;
+long upperLimitStep      = TRAVEL_STEPS - SAFE_MARGIN_STEPS;
+uint16_t stepDelayUs     = RUN_MAX_DELAY_US;
+
+bool homed               = false;
+bool lastStepUp          = false;
+bool hasLastDir          = false;
+bool driverEnabled       = false;
+unsigned long lastCmdMs  = 0;
+unsigned long lastMoveMs = 0;
+unsigned long lastStepUs = 0;
+
+String rxLine;
+
+inline bool isTopHit() {
+  return digitalRead(PIN_LIM_TOP) == LOW;
+}
+
+inline bool isBotHit() {
+  return digitalRead(PIN_LIM_BOT) == HIGH;
+}
+
+inline long clampTarget(long s) {
+  long lo = SAFE_MARGIN_STEPS;
+  long hi = upperLimitStep;
+  if (hi < lo) hi = lo;
+  if (s < lo) return lo;
+  if (s > hi) return hi;
+  return s;
+}
+
+void setDriverEnabled(bool enable) {
+  if (driverEnabled == enable) return;
+  driverEnabled = enable;
+  digitalWrite(PIN_TB_EN, enable ? HIGH : LOW);
+  if (enable) {
+    delayMicroseconds(ENA_SETTLE_US);
+  }
+}
+
+inline void setDirection(bool moveUp) {
+  bool pinLow = moveUp ? dirUpIsLow : !dirUpIsLow;
+  digitalWrite(PIN_TB_DIR, pinLow ? LOW : HIGH);
+}
+
+inline void emitStepPulse() {
+  digitalWrite(PIN_TB_STEP, LOW);
+  delayMicroseconds(STEP_PULSE_US);
+  digitalWrite(PIN_TB_STEP, HIGH);
+  lastMoveMs = millis();
+}
+
+void stepOnce(bool moveUp) {
+  setDriverEnabled(true);
+  if (!hasLastDir || moveUp != lastStepUp) {
+    setDirection(moveUp);
+    delayMicroseconds(DIR_SETTLE_US);
+    lastStepUp = moveUp;
+    hasLastDir = true;
+  }
+  emitStepPulse();
+  currentStep += moveUp ? 1L : -1L;
+}
+
+bool homeToBottomAndCenter() {
+  Serial.println(F("STATE:HOMING"));
+  homed = false;
+  upperLimitStep = TRAVEL_STEPS - SAFE_MARGIN_STEPS;
+  setDriverEnabled(true);
+
+  setDirection(false);
+  lastStepUp = false;
+  hasLastDir = true;
+  delayMicroseconds(DIR_SETTLE_US);
+
+  bool flippedOnce = false;
+  unsigned long startMs = millis();
+
+  while (!isBotHit()) {
+    if (isTopHit()) {
+      if (AUTO_FLIP_DIR && !flippedOnce) {
+        flippedOnce = true;
+        dirUpIsLow = !dirUpIsLow;
+        Serial.println(F("WARN:DIR_AUTO_FLIPPED"));
+        setDirection(false);
+        delayMicroseconds(DIR_SETTLE_US);
+        for (int i = 0; i < 80; ++i) {
+          emitStepPulse();
+          delayMicroseconds(HOME_STEP_DELAY_US);
+          yield();
+        }
+        startMs = millis();
+        continue;
+      }
+      Serial.println(F("ERR:TOP_LIMIT_ON_HOME"));
+      setDriverEnabled(false);
+      return false;
+    }
+
+    if (millis() - startMs > 25000UL) {
+      Serial.println(F("ERR:HOME_TIMEOUT"));
+      setDriverEnabled(false);
+      return false;
+    }
+
+    emitStepPulse();
+    currentStep -= 1L;
+    delayMicroseconds(HOME_STEP_DELAY_US);
+    yield();
+  }
+
+  setDirection(true);
+  lastStepUp = true;
+  hasLastDir = true;
+  delayMicroseconds(DIR_SETTLE_US);
+
+  for (long i = 0; i < BOT_BACKOFF_STEPS; ++i) {
+    if (isTopHit()) break;
+    emitStepPulse();
+    currentStep += 1L;
+    delayMicroseconds(HOME_STEP_DELAY_US);
+    yield();
+  }
+
+  currentStep = 0L;
+  homed = true;
+  stepDelayUs = RUN_MAX_DELAY_US;
+  targetStep = clampTarget(CENTER_STEPS);
+  lastCmdMs = millis();
+  lastMoveMs = millis();
+
+  while (currentStep != targetStep) {
+    bool up = targetStep > currentStep;
+    if (up && isTopHit()) break;
+    if (!up && isBotHit()) break;
+    stepOnce(up);
+    delayMicroseconds(HOME_STEP_DELAY_US);
+    yield();
+  }
+
+  Serial.print(F("STATE:READY | POS_STEPS="));
+  Serial.print(currentStep);
+  Serial.print(F(" | TARGET_STEPS="));
+  Serial.println(targetStep);
+  return true;
+}
+
+void handleCommand(const String& cmd) {
+  if (cmd.startsWith("P:")) {
+    float mm = cmd.substring(2).toFloat();
+    mm = constrain(mm, 0.0f, TRAVEL_MM);
+    long reqSteps = static_cast<long>(mm / MM_PER_STEP + 0.5f);
+    targetStep = clampTarget(reqSteps);
+    lastCmdMs = millis();
+  } else if (cmd.startsWith("S:")) {
+    long reqSteps = cmd.substring(2).toInt();
+    targetStep = clampTarget(reqSteps);
+    lastCmdMs = millis();
+  } else if (cmd == "H") {
+    homeToBottomAndCenter();
+  } else if (cmd == "C") {
+    if (homed) {
+      targetStep = clampTarget(CENTER_STEPS);
+      lastCmdMs = millis();
+    }
+  } else if (cmd == "IDLE") {
+    targetStep = currentStep;
+    setDriverEnabled(false);
+    Serial.println(F("STATE:IDLE_NO_HOLD"));
+  } else if (cmd == "STOP") {
+    targetStep = currentStep;
+    setDriverEnabled(false);
+    Serial.println(F("STATE:STOPPED"));
+  }
+}
+
+void pollSerial() {
+  while (Serial.available() > 0) {
+    char c = static_cast<char>(Serial.read());
+    if (c == '\n') {
+      rxLine.trim();
+      if (rxLine.length() > 0) {
+        handleCommand(rxLine);
+      }
+      rxLine = "";
+    } else if (c != '\r') {
+      if (rxLine.length() < 32) {
+        rxLine += c;
+      }
+    }
+  }
+}
+
+void updateActuator() {
+  if (!homed) return;
+
+  if (millis() - lastCmdMs > TELEMETRY_TIMEOUT_MS) {
+    targetStep = clampTarget(CENTER_STEPS);
+  }
+
+  long delta = targetStep - currentStep;
+  if (delta == 0L) {
+    stepDelayUs = RUN_MAX_DELAY_US;
+    if (DISABLE_HOLD_WHEN_IDLE && (millis() - lastMoveMs >= IDLE_RELEASE_MS)) {
+      setDriverEnabled(false);
+    }
+    return;
+  }
+
+  setDriverEnabled(true);
+
+  unsigned long nowUs = micros();
+  if (nowUs - lastStepUs < stepDelayUs) return;
+
+  bool moveUp = delta > 0L;
+  long absDelta = labs(delta);
+
+  if (moveUp && isTopHit()) {
+    for (int i = 0; i < 15; ++i) {
+      if (isBotHit() || currentStep <= 0L) break;
+      stepOnce(false);
+      delayMicroseconds(HOME_STEP_DELAY_US);
+      yield();
+    }
+    upperLimitStep = currentStep - 3L;
+    if (upperLimitStep < SAFE_MARGIN_STEPS) upperLimitStep = SAFE_MARGIN_STEPS;
+    targetStep = clampTarget(currentStep);
+    Serial.println(F("WARN:TOP_LIMIT"));
+    return;
+  }
+
+  if (!moveUp && isBotHit()) {
+    currentStep = 0L;
+    targetStep = clampTarget(0L);
+    Serial.println(F("WARN:BOT_LIMIT"));
+    return;
+  }
+
+  uint16_t desiredDelay = RUN_MIN_DELAY_US;
+  if (absDelta < 50L) {
+    desiredDelay = map(absDelta, 1L, 50L, RUN_MAX_DELAY_US, RUN_MIN_DELAY_US);
+  }
+
+  if (stepDelayUs > desiredDelay) {
+    stepDelayUs = (stepDelayUs - ACCEL_RAMP_STEP_US > desiredDelay)
+                    ? (stepDelayUs - ACCEL_RAMP_STEP_US)
+                    : desiredDelay;
+  } else if (stepDelayUs < desiredDelay) {
+    stepDelayUs = (stepDelayUs + ACCEL_RAMP_STEP_US < desiredDelay)
+                    ? (stepDelayUs + ACCEL_RAMP_STEP_US)
+                    : desiredDelay;
+  }
+
+  stepOnce(moveUp);
+  lastStepUs = nowUs;
+}
+
+void setup() {
+  Serial.begin(115200);
+  rxLine.reserve(32);
+
+  pinMode(PIN_TB_EN, OUTPUT);
+  digitalWrite(PIN_TB_EN, HIGH);
+  driverEnabled = true;
+
+  pinMode(PIN_TB_STEP, OUTPUT);
+  digitalWrite(PIN_TB_STEP, HIGH);
+
+  pinMode(PIN_TB_DIR, OUTPUT);
+  digitalWrite(PIN_TB_DIR, HIGH);
+
+  pinMode(PIN_LIM_TOP, INPUT_PULLUP);
+  pinMode(PIN_LIM_BOT, INPUT_PULLUP);
+
+  delay(300);
+  homeToBottomAndCenter();
+}
+
+void loop() {
+  pollSerial();
+  updateActuator();
+  yield();
+}

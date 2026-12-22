@@ -1,0 +1,245 @@
+#include <Arduino.h>
+
+// --- Пины по распиновке ---
+constexpr uint8_t PIN_TMC_EN   = D0; // GPIO16: LOW = включен, HIGH = выключен
+constexpr uint8_t PIN_LIM_TOP  = D3; // GPIO0:  NO -> GND (нажат = LOW)
+constexpr uint8_t PIN_TMC_STEP = D5; // GPIO14: импульс шага
+constexpr uint8_t PIN_TMC_DIR  = D6; // GPIO12: направление
+constexpr uint8_t PIN_LIM_BOT  = D7; // GPIO13: NC -> GND (не нажат = LOW, нажат = HIGH)
+
+// --- Кинематика (шестерня 40 мм, NEMA17 200 шагов/об) ---
+constexpr float GEAR_DIAMETER_MM     = 40.0f;
+constexpr float GEAR_CIRCUMFERENCE_MM = 3.14159265f * GEAR_DIAMETER_MM;
+constexpr int   FULL_STEPS_PER_REV   = 200;
+constexpr int   MICROSTEPS           = 16;
+constexpr long  STEPS_PER_REV        = static_cast<long>(FULL_STEPS_PER_REV) * MICROSTEPS;
+constexpr float MM_PER_STEP          = GEAR_CIRCUMFERENCE_MM / static_cast<float>(STEPS_PER_REV); // ~0.039270
+
+// --- Фактические калибровочные данные ---
+constexpr long  BOT_BACKOFF_STEPS    = 30L;                      // Отход от нижнего концевика до 0 рабочей шкалы
+constexpr long  ACTUAL_SPAN_STEPS    = 769L;                     // Фактический рабочий ход в шагах (WORK_SPAN_STEPS=769)
+constexpr float ACTUAL_SPAN_MM       = ACTUAL_SPAN_STEPS * MM_PER_STEP; // ~30.20 мм
+constexpr long  ACTUAL_MID_STEPS     = ACTUAL_SPAN_STEPS / 2L;   // 384 шага (~15.10 мм от 0 рабочей шкалы)
+constexpr long  EDGE_GUARD_STEPS     = 10L;                      // Мягкий отступ от крайних концевиков
+
+// --- Направление и тайминги ---
+constexpr bool     DIR_UP_HIGH         = true;
+constexpr uint16_t STEP_PULSE_US       = 6;
+constexpr uint16_t HOMING_DELAY_US     = 1500;
+constexpr uint16_t MIN_STEP_DELAY_US   = 320;
+constexpr uint16_t MAX_STEP_DELAY_US   = 1200;
+constexpr unsigned long CMD_TIMEOUT_MS = 1500;
+
+// currentSteps = позиция в рабочей шкале: 0 = нижний рабочий край, ACTUAL_SPAN_STEPS (769) = верхний рабочий край
+long currentSteps       = 0L;
+long targetSteps        = ACTUAL_MID_STEPS;
+long maxAllowedSteps    = ACTUAL_SPAN_STEPS - EDGE_GUARD_STEPS;
+uint16_t currentDelayUs = MAX_STEP_DELAY_US;
+
+bool driverEnabled      = false;
+bool isHomed            = false;
+bool lastDirUp          = true;
+unsigned long lastCmdMs = 0;
+unsigned long lastStepUs = 0;
+
+String serialBuf;
+
+inline bool topLimitHit()    { return digitalRead(PIN_LIM_TOP) == LOW; }
+inline bool bottomLimitHit() { return digitalRead(PIN_LIM_BOT) == HIGH; }
+
+inline long clampWorkSteps(long s) {
+  long minS = EDGE_GUARD_STEPS;
+  long maxS = maxAllowedSteps;
+  if (maxS < minS) maxS = minS;
+  if (s < minS) return minS;
+  if (s > maxS) return maxS;
+  return s;
+}
+
+void setDriver(bool enable) {
+  driverEnabled = enable;
+  digitalWrite(PIN_TMC_EN, enable ? LOW : HIGH);
+}
+
+void doRawStep(bool moveUp) {
+  bool dirLevel = moveUp ? DIR_UP_HIGH : !DIR_UP_HIGH;
+  if (moveUp != lastDirUp) {
+    digitalWrite(PIN_TMC_DIR, dirLevel ? HIGH : LOW);
+    delayMicroseconds(5);
+    lastDirUp = moveUp;
+  }
+  digitalWrite(PIN_TMC_STEP, HIGH);
+  delayMicroseconds(STEP_PULSE_US);
+  digitalWrite(PIN_TMC_STEP, LOW);
+  currentSteps += moveUp ? 1L : -1L;
+}
+
+bool homeBottomAndCenter() {
+  Serial.println(F("STATE:HOMING"));
+  setDriver(true);
+  isHomed = false;
+  maxAllowedSteps = ACTUAL_SPAN_STEPS - EDGE_GUARD_STEPS;
+
+  unsigned long t0 = millis();
+  while (!bottomLimitHit()) {
+    if (topLimitHit()) {
+      setDriver(false);
+      Serial.println(F("ERR:TOP_LIMIT_DURING_HOME"));
+      return false;
+    }
+    if (millis() - t0 > 20000UL) {
+      setDriver(false);
+      Serial.println(F("ERR:HOME_TIMEOUT"));
+      return false;
+    }
+    doRawStep(false);
+    delayMicroseconds(HOMING_DELAY_US);
+    yield();
+  }
+
+  // Отход вверх от нижнего концевика на 30 шагов -> это точка 0 рабочей шкалы
+  for (long i = 0; i < BOT_BACKOFF_STEPS; ++i) {
+    if (topLimitHit()) break;
+    doRawStep(true);
+    delayMicroseconds(HOMING_DELAY_US);
+    yield();
+  }
+
+  currentSteps = 0L;
+  isHomed = true;
+  currentDelayUs = MAX_STEP_DELAY_US;
+  targetSteps = clampWorkSteps(ACTUAL_MID_STEPS);
+  lastCmdMs = millis();
+
+  Serial.print(F("STATE:READY | SPAN_STEPS="));
+  Serial.print(ACTUAL_SPAN_STEPS);
+  Serial.print(F(" | MID_STEPS="));
+  Serial.println(targetSteps);
+  return true;
+}
+
+void parseCommand(const String& cmd) {
+  if (cmd.startsWith("P:")) {
+    // Позиция в миллиметрах от 0 до ACTUAL_SPAN_MM (~30.20 мм)
+    float mm = cmd.substring(2).toFloat();
+    mm = constrain(mm, 0.0f, ACTUAL_SPAN_MM);
+    long requested = static_cast<long>(mm / MM_PER_STEP + 0.5f);
+    targetSteps = clampWorkSteps(requested);
+    lastCmdMs = millis();
+    if (!driverEnabled && isHomed) setDriver(true);
+  } else if (cmd.startsWith("S:")) {
+    // Позиция напрямую в шагах рабочей шкалы (0..769)
+    long requested = cmd.substring(2).toInt();
+    targetSteps = clampWorkSteps(requested);
+    lastCmdMs = millis();
+    if (!driverEnabled && isHomed) setDriver(true);
+  } else if (cmd == "H") {
+    homeBottomAndCenter();
+  } else if (cmd == "C") {
+    if (isHomed) {
+      if (!driverEnabled) setDriver(true);
+      targetSteps = clampWorkSteps(ACTUAL_MID_STEPS);
+      lastCmdMs = millis();
+    }
+  } else if (cmd == "STOP") {
+    targetSteps = currentSteps;
+    setDriver(false);
+    Serial.println(F("STATE:STOPPED"));
+  }
+}
+
+void readSerial() {
+  while (Serial.available() > 0) {
+    char c = static_cast<char>(Serial.read());
+    if (c == '\n') {
+      serialBuf.trim();
+      if (serialBuf.length() > 0) {
+        parseCommand(serialBuf);
+      }
+      serialBuf = "";
+    } else if (c != '\r') {
+      if (serialBuf.length() < 32) {
+        serialBuf += c;
+      }
+    }
+  }
+}
+
+void updateMotion() {
+  if (!isHomed || !driverEnabled) return;
+
+  if (millis() - lastCmdMs > CMD_TIMEOUT_MS) {
+    targetSteps = clampWorkSteps(ACTUAL_MID_STEPS);
+  }
+
+  long diff = targetSteps - currentSteps;
+  if (diff == 0L) {
+    currentDelayUs = MAX_STEP_DELAY_US;
+    return;
+  }
+
+  unsigned long nowUs = micros();
+  if (nowUs - lastStepUs < currentDelayUs) return;
+
+  bool moveUp = diff > 0L;
+  long dist = labs(diff);
+
+  if (moveUp && topLimitHit()) {
+    // Откат на 20 шагов вниз от верхнего концевика и корректировка верхнего лимита
+    for (int i = 0; i < 20; ++i) {
+      if (bottomLimitHit() || currentSteps <= 0L) break;
+      doRawStep(false);
+      delayMicroseconds(HOMING_DELAY_US);
+      yield();
+    }
+    maxAllowedSteps = currentSteps - 5L;
+    if (maxAllowedSteps < EDGE_GUARD_STEPS) maxAllowedSteps = EDGE_GUARD_STEPS;
+    targetSteps = clampWorkSteps(currentSteps);
+    Serial.println(F("WARN:TOP_LIMIT"));
+    return;
+  }
+
+  if (!moveUp && bottomLimitHit()) {
+    currentSteps = 0L;
+    targetSteps = clampWorkSteps(0L);
+    Serial.println(F("WARN:BOT_LIMIT"));
+    return;
+  }
+
+  uint16_t desiredDelay = MIN_STEP_DELAY_US;
+  if (dist < 70L) {
+    desiredDelay = map(dist, 1L, 70L, MAX_STEP_DELAY_US, MIN_STEP_DELAY_US);
+  }
+  if (currentDelayUs > desiredDelay) {
+    currentDelayUs = (currentDelayUs - 12 > desiredDelay) ? (currentDelayUs - 12) : desiredDelay;
+  } else if (currentDelayUs < desiredDelay) {
+    currentDelayUs = (currentDelayUs + 18 < desiredDelay) ? (currentDelayUs + 18) : desiredDelay;
+  }
+
+  doRawStep(moveUp);
+  lastStepUs = nowUs;
+}
+
+void setup() {
+  Serial.begin(115200);
+  serialBuf.reserve(32);
+
+  pinMode(PIN_TMC_EN, OUTPUT);
+  digitalWrite(PIN_TMC_EN, HIGH);
+
+  pinMode(PIN_TMC_STEP, OUTPUT);
+  digitalWrite(PIN_TMC_DIR, LOW);
+  pinMode(PIN_TMC_DIR, OUTPUT);
+
+  pinMode(PIN_LIM_TOP, INPUT_PULLUP);
+  pinMode(PIN_LIM_BOT, INPUT_PULLUP);
+
+  delay(300);
+  homeBottomAndCenter();
+}
+
+void loop() {
+  readSerial();
+  updateMotion();
+  yield();
+}
